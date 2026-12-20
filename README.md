@@ -93,7 +93,43 @@ This checks tensor shapes, backward gradients on every trainable parameter, exac
 
 This verifies strict IEEE `float32` re-parameterization parity (`max_diff < 1e-4`), exports fused `deploy_<name>_fp16.pt` (~10.4 MB), evaluates every checkpoint on identical degradation and confusable-spelling stress suites, optionally runs zero-shot real STR benchmarks (**IIIT5K, SVT, IC13, IC15, CUTE80**), and prints disagreement examples + JSON output.
 
-### 6. Monitor with TensorBoard
+### 6. Phase 3 — Real Scene-Text & MJSynth Training
+
+#### Experiment 3A: Real-Data Transfer & Low-Data Fine-Tuning (~3–5 min on A100)
+Uses real `:train` splits (`IIIT5K:train`, `SVT:train`, `IC13:train`, `IC15:train`) with a deterministic 10% holdout for validation — all 5 `:test` benchmarks remain unseen.
+
+```bash
+!pip install -q datasets
+# Fine-tune existing joint checkpoint on 100% real train pool (pass --data_fraction 0.1 or 0.25 for low-data ablations)
+!python train.py \
+  --config configs/finetune_real_a100.yaml \
+  --init_from /content/drive/MyDrive/Projects/RepText-CLIP/runs/joint_exp1/best.pt \
+  --save_dir /content/drive/MyDrive/Projects/RepText-CLIP/runs/ft_real_joint
+
+# Matched Pure-CTC control
+!python train.py \
+  --config configs/finetune_real_a100.yaml \
+  --init_from /content/drive/MyDrive/Projects/RepText-CLIP/runs/ctc_baseline/best.pt \
+  --lambda_clip 0.0 \
+  --save_dir /content/drive/MyDrive/Projects/RepText-CLIP/runs/ft_real_ctc
+```
+
+#### Experiment 3B: Large-Scale MJSynth Streaming + Realistic Synthetic Mix (~25–35 min on A100)
+Streams **MJSynth** (`priyank-m/MJSynth_text_recognition:train`, auto-fallback to `redactable-llm/synth-text-recognition:train`) mixed with 20% realistic scene-text synthetic renders (gradients, textures, outlines/shadows, tight crops, perspective warps) while validating leak-free on `IIIT5K:train` + `SVT:train`.
+
+```bash
+# RepText-CLIP (cosine-annealed lambda_clip 0.25 -> 0.0)
+!python train.py \
+  --config configs/mjsynth_annealed_a100.yaml \
+  --save_dir /content/drive/MyDrive/Projects/RepText-CLIP/runs/mjsynth_annealed
+
+# Matched Pure-CTC baseline
+!python train.py \
+  --config configs/mjsynth_ctc_a100.yaml \
+  --save_dir /content/drive/MyDrive/Projects/RepText-CLIP/runs/mjsynth_ctc
+```
+
+### 7. Monitor with TensorBoard
 ```bash
 %load_ext tensorboard
 %tensorboard --logdir /content/drive/MyDrive/Projects/RepText-CLIP/runs
@@ -102,11 +138,10 @@ This verifies strict IEEE `float32` re-parameterization parity (`max_diff < 1e-4
 Or open [`notebooks/colab_train.ipynb`](notebooks/colab_train.ipynb) directly in Google Colab.
 
 ## Configs Included
-- `configs/annealed_a100.yaml` — **Recommended:** equal-budget 50-epoch cosine-annealed CLIP → CTC (`lambda_clip: 0.25 → 0.0` over first 80% of epochs, A100)
-- `configs/annealed_l4.yaml` — **Recommended:** same annealed recipe for L4 24 GB (`batch_size=256`, `grad_accum=4`)
-- `configs/a100.yaml` — Constant joint CLIP+CTC (`bf16`, `batch_size=1024`, `grad_accum=1`)
-- `configs/l4.yaml` — Constant joint CLIP+CTC (`bf16`, `batch_size=256`, `grad_accum=4`)
-- `configs/l40s.yaml` — Constant joint CLIP+CTC (`bf16`, `batch_size=1024`, `grad_accum=1`)
-- `configs/baseline_ctc_a100.yaml` — Pure-CTC ablation (A100)
-- `configs/baseline_ctc_l4.yaml` — Pure-CTC ablation (L4)
+- `configs/finetune_real_a100.yaml` / `configs/finetune_real_l4.yaml` — Experiment 3A: real STR transfer & low-data fine-tuning (`--data_fraction`)
+- `configs/mjsynth_annealed_a100.yaml` / `configs/mjsynth_annealed_l4.yaml` — Experiment 3B: streaming MJSynth + realistic synth mix (annealed CLIP → CTC)
+- `configs/mjsynth_ctc_a100.yaml` — Experiment 3B control: streaming MJSynth Pure-CTC baseline
+- `configs/annealed_a100.yaml` / `configs/annealed_l4.yaml` — Equal-budget 50-epoch synthetic cosine-annealed CLIP → CTC
+- `configs/a100.yaml` / `configs/l4.yaml` / `configs/l40s.yaml` — Constant joint CLIP+CTC
+- `configs/baseline_ctc_a100.yaml` / `configs/baseline_ctc_l4.yaml` — Synthetic Pure-CTC ablation
 - `configs/stage1_clip_a100.yaml` — Stage-1 CLIP-only pre-training (A100)

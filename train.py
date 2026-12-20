@@ -16,10 +16,11 @@ import numpy as np
 import torch
 import torch.nn as nn
 import yaml
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, IterableDataset
 from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 
+from data.scene_text import HFSTRDataset, HFStreamingSTRDataset
 from data.synthetic_ocr import GPUAugmentor, SyntheticOCRDataset, ocr_collate_fn
 from losses.text_clip_loss import TextCLIPCTCLoss
 from models.text_clip import CharTokenizer, TextCLIPModel
@@ -184,6 +185,10 @@ def apply_cli_overrides(cfg: dict[str, Any], args: argparse.Namespace) -> dict[s
         cfg["loss"]["clip_decay_end_fraction"] = args.clip_decay_end_fraction
     if args.lambda_ctc is not None:
         cfg["loss"]["lambda_ctc"] = args.lambda_ctc
+    if args.data_fraction is not None:
+        cfg["data"]["data_fraction"] = args.data_fraction
+    if args.monitor_metric is not None:
+        cfg["training"]["monitor_metric"] = args.monitor_metric
     if args.precision is not None:
         cfg["training"]["precision"] = args.precision
     return cfg
@@ -213,6 +218,125 @@ def build_model_from_cfg(cfg: dict[str, Any], tokenizer: CharTokenizer) -> TextC
     )
 
 
+def build_datasets(
+    cfg: dict[str, Any],
+    tokenizer: CharTokenizer,
+) -> tuple[Any, Any, str]:
+    """Construct ``(train_dataset, val_dataset, source_name)`` from config."""
+    dcfg = cfg["data"]
+    source = str(dcfg.get("source", "synthetic")).lower().strip()
+    common = {
+        "tokenizer": tokenizer,
+        "img_height": int(dcfg.get("img_height", 32)),
+        "img_width": int(dcfg.get("img_width", 128)),
+        "max_text_len": int(dcfg.get("max_text_len", 32)),
+    }
+    num_hard_negatives = int(dcfg.get("num_hard_negatives", 2))
+    augment_on_gpu = bool(dcfg.get("augment_on_gpu", True))
+    max_word_len = int(dcfg.get("max_word_len", 18))
+
+    if source == "synthetic":
+        realistic_scene = bool(dcfg.get("realistic_scene", False))
+        train_ds = SyntheticOCRDataset(
+            num_samples=int(dcfg.get("train_samples_per_epoch", 102400)),
+            min_word_len=int(dcfg.get("min_word_len", 2)),
+            max_word_len=max_word_len,
+            num_hard_negatives=num_hard_negatives,
+            font_dirs=dcfg.get("font_dirs"),
+            word_list_path=dcfg.get("word_list_path"),
+            augment_on_cpu=not augment_on_gpu,
+            realistic_scene=realistic_scene,
+            seed=None,
+            **common,
+        )
+        val_ds = SyntheticOCRDataset(
+            num_samples=int(dcfg.get("val_samples", 4096)),
+            min_word_len=int(dcfg.get("min_word_len", 2)),
+            max_word_len=max_word_len,
+            num_hard_negatives=num_hard_negatives,
+            font_dirs=dcfg.get("font_dirs"),
+            word_list_path=dcfg.get("word_list_path"),
+            augment_on_cpu=False,
+            realistic_scene=realistic_scene,
+            seed=int(dcfg.get("val_seed", 1337)),
+            **common,
+        )
+        return train_ds, val_ds, source
+
+    if source == "hf_real":
+        train_repos = list(dcfg["train_repos"])
+        val_repos = dcfg.get("val_repos")
+        holdout = float(dcfg.get("val_holdout_fraction", 0.10))
+        subset_seed = int(dcfg.get("val_seed", 42))
+        data_fraction = float(dcfg.get("data_fraction", 1.0))
+        repeat_factor = int(dcfg.get("repeat_factor", 4))
+
+        train_ds = HFSTRDataset(
+            repo_specs=train_repos,
+            max_word_len=max_word_len,
+            num_hard_negatives=num_hard_negatives,
+            data_fraction=data_fraction,
+            val_holdout_fraction=(0.0 if val_repos else holdout),
+            split_mode=("all" if val_repos else "train"),
+            subset_seed=subset_seed,
+            repeat_factor=repeat_factor,
+            seed=None,
+            **common,
+        )
+        if val_repos:
+            val_ds = HFSTRDataset(
+                repo_specs=list(val_repos),
+                max_word_len=max_word_len,
+                num_hard_negatives=num_hard_negatives,
+                val_holdout_fraction=0.0,
+                split_mode="all",
+                repeat_factor=1,
+                seed=int(dcfg.get("val_seed", 1337)),
+                **common,
+            )
+        else:
+            val_ds = HFSTRDataset(
+                repo_specs=train_repos,
+                max_word_len=max_word_len,
+                num_hard_negatives=num_hard_negatives,
+                val_holdout_fraction=holdout,
+                split_mode="val",
+                subset_seed=subset_seed,
+                repeat_factor=1,
+                seed=int(dcfg.get("val_seed", 1337)),
+                **common,
+            )
+        return train_ds, val_ds, source
+
+    if source == "hf_stream":
+        train_ds = HFStreamingSTRDataset(
+            repo_candidates=list(dcfg["train_repos"]),
+            samples_per_epoch=int(dcfg.get("train_samples_per_epoch", 204800)),
+            max_word_len=max_word_len,
+            num_hard_negatives=num_hard_negatives,
+            shuffle_buffer=int(dcfg.get("shuffle_buffer", 10000)),
+            synthetic_mix_ratio=float(dcfg.get("synthetic_mix_ratio", 0.20)),
+            realistic_scene_synth=bool(dcfg.get("realistic_scene", True)),
+            seed=int(cfg["training"].get("seed", 42)),
+            **common,
+        )
+        val_ds = HFSTRDataset(
+            repo_specs=list(dcfg["val_repos"]),
+            max_word_len=max_word_len,
+            num_hard_negatives=num_hard_negatives,
+            val_holdout_fraction=0.0,
+            split_mode="all",
+            repeat_factor=1,
+            seed=int(dcfg.get("val_seed", 1337)),
+            **common,
+        )
+        return train_ds, val_ds, source
+
+    raise ValueError(
+        f"Unsupported data.source={source!r}. Choose from 'synthetic', 'hf_real', 'hf_stream'."
+    )
+
+
 def train_one_epoch(
     model: TextCLIPModel,
     criterion: TextCLIPCTCLoss,
@@ -228,6 +352,7 @@ def train_one_epoch(
     grad_clip_norm: float,
     epoch: int,
     global_step: int,
+    total_batches: int | None = None,
 ) -> tuple[dict[str, float], int]:
     model.train()
     criterion.train()
@@ -242,10 +367,29 @@ def train_one_epoch(
     logit_scale_last = 0.0
     num_batches = 0
     num_samples = 0
+    pending_accum = 0
     start_time = time.perf_counter()
 
-    pbar = tqdm(loader, desc=f"Epoch {epoch:03d} [train]", leave=False)
-    for step_idx, batch in enumerate(pbar):
+    def _optimizer_step() -> None:
+        nonlocal global_step
+        if scaler.is_enabled():
+            scaler.unscale_(optimizer)
+        if grad_clip_norm > 0:
+            torch.nn.utils.clip_grad_norm_(
+                list(model.parameters()) + list(criterion.parameters()),
+                max_norm=grad_clip_norm,
+            )
+        if scaler.is_enabled():
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        scheduler.step()
+        global_step += 1
+
+    pbar = tqdm(loader, desc=f"Epoch {epoch:03d} [train]", total=total_batches, leave=False)
+    for batch in pbar:
         images = batch["images"].to(device, non_blocking=True)
         images = augmentor(images)
 
@@ -278,23 +422,10 @@ def train_one_epoch(
         else:
             loss_scaled.backward()
 
-        is_update_step = ((step_idx + 1) % grad_accum_steps == 0) or (step_idx + 1 == len(loader))
-        if is_update_step:
-            if scaler.is_enabled():
-                scaler.unscale_(optimizer)
-            if grad_clip_norm > 0:
-                torch.nn.utils.clip_grad_norm_(
-                    list(model.parameters()) + list(criterion.parameters()),
-                    max_norm=grad_clip_norm,
-                )
-            if scaler.is_enabled():
-                scaler.step(optimizer)
-                scaler.update()
-            else:
-                optimizer.step()
-            optimizer.zero_grad(set_to_none=True)
-            scheduler.step()
-            global_step += 1
+        pending_accum += 1
+        if pending_accum >= grad_accum_steps:
+            _optimizer_step()
+            pending_accum = 0
 
         bsz = images.shape[0]
         total_loss_sum += float(losses["loss"].detach().item())
@@ -310,6 +441,9 @@ def train_one_epoch(
             ctc=f"{ctc_loss_sum / num_batches:.3f}",
             lr=f"{optimizer.param_groups[0]['lr']:.2e}",
         )
+
+    if pending_accum > 0:
+        _optimizer_step()
 
     elapsed = max(1e-6, time.perf_counter() - start_time)
     metrics = {
@@ -392,6 +526,7 @@ def evaluate(
         "loss_ctc": ctc_loss_sum / max(1, num_batches),
         "word_acc": ocr_metrics["word_acc"],
         "word_acc_ci": ocr_metrics["word_acc_ci"],
+        "alnum36_acc": ocr_metrics["alnum36_acc"],
         "cer": ocr_metrics["cer"],
     }
     samples = list(zip(all_targets[:5], all_preds[:5]))
@@ -435,6 +570,13 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--clip_decay_end_fraction", type=float, default=None)
     parser.add_argument("--lambda_ctc", type=float, default=None)
+    parser.add_argument("--data_fraction", type=float, default=None)
+    parser.add_argument(
+        "--monitor_metric",
+        type=str,
+        default=None,
+        choices=["word_acc", "alnum36_acc", "loss_clip"],
+    )
     parser.add_argument("--precision", type=str, default=None, choices=["bf16", "fp16", "fp32"])
     return parser.parse_args()
 
@@ -497,49 +639,28 @@ def main() -> None:
     augment_on_gpu = bool(dcfg.get("augment_on_gpu", True))
     augmentor = GPUAugmentor().to(device) if augment_on_gpu else nn.Identity().to(device)
 
-    train_dataset = SyntheticOCRDataset(
-        num_samples=int(dcfg.get("train_samples_per_epoch", 102400)),
-        tokenizer=tokenizer,
-        img_height=int(dcfg.get("img_height", 32)),
-        img_width=int(dcfg.get("img_width", 128)),
-        max_text_len=int(dcfg.get("max_text_len", 32)),
-        min_word_len=int(dcfg.get("min_word_len", 2)),
-        max_word_len=int(dcfg.get("max_word_len", 18)),
-        num_hard_negatives=int(dcfg.get("num_hard_negatives", 2)),
-        font_dirs=dcfg.get("font_dirs"),
-        word_list_path=dcfg.get("word_list_path"),
-        augment_on_cpu=not augment_on_gpu,
-        seed=None,
-    )
-    val_dataset = SyntheticOCRDataset(
-        num_samples=int(dcfg.get("val_samples", 4096)),
-        tokenizer=tokenizer,
-        img_height=int(dcfg.get("img_height", 32)),
-        img_width=int(dcfg.get("img_width", 128)),
-        max_text_len=int(dcfg.get("max_text_len", 32)),
-        min_word_len=int(dcfg.get("min_word_len", 2)),
-        max_word_len=int(dcfg.get("max_word_len", 18)),
-        num_hard_negatives=int(dcfg.get("num_hard_negatives", 2)),
-        font_dirs=dcfg.get("font_dirs"),
-        word_list_path=dcfg.get("word_list_path"),
-        augment_on_cpu=False,
-        seed=int(dcfg.get("val_seed", 1337)),
-    )
+    train_dataset, val_dataset, data_source = build_datasets(cfg, tokenizer)
+    is_iterable = isinstance(train_dataset, IterableDataset)
 
     num_workers = int(dcfg.get("num_workers", 2))
     pin_memory = device.type == "cuda"
     batch_size = int(tcfg["batch_size"])
     grad_accum_steps = max(1, int(tcfg.get("grad_accum_steps", 1)))
 
+    print(
+        f"Data source: {data_source} | train_len={len(train_dataset):,} "
+        f"| val_len={len(val_dataset):,} | iterable={is_iterable}"
+    )
+
     train_loader = DataLoader(
         train_dataset,
         batch_size=batch_size,
-        shuffle=True,
+        shuffle=(not is_iterable),
         num_workers=num_workers,
         pin_memory=pin_memory,
         drop_last=True,
         collate_fn=ocr_collate_fn,
-        persistent_workers=(num_workers > 0),
+        persistent_workers=(num_workers > 0 and not is_iterable),
     )
     val_loader = DataLoader(
         val_dataset,
@@ -553,7 +674,8 @@ def main() -> None:
     )
 
     epochs = int(tcfg.get("epochs", 50))
-    steps_per_epoch = math.ceil(len(train_loader) / float(grad_accum_steps))
+    num_batches_per_epoch = max(1, len(train_dataset) // batch_size)
+    steps_per_epoch = max(1, math.ceil(num_batches_per_epoch / float(grad_accum_steps)))
     total_steps = epochs * steps_per_epoch
     warmup_epochs = float(tcfg.get("warmup_epochs", 2.0))
     warmup_steps = int(warmup_epochs * steps_per_epoch)
@@ -573,9 +695,13 @@ def main() -> None:
     )
     scaler = torch.amp.GradScaler(device="cuda", enabled=use_scaler)
 
-    # Metric selection: higher word_acc when CTC is active; lower loss_clip for Stage-1 CLIP-only.
-    monitor_higher_better = criterion.lambda_ctc > 0.0
-    monitor_name = "word_acc" if monitor_higher_better else "loss_clip"
+    # Metric selection: explicit config override, else alnum36_acc for real/stream, word_acc for synthetic.
+    if criterion.lambda_ctc <= 0.0:
+        monitor_name = "loss_clip"
+    else:
+        default_monitor = "alnum36_acc" if data_source != "synthetic" else "word_acc"
+        monitor_name = str(tcfg.get("monitor_metric", default_monitor))
+    monitor_higher_better = monitor_name != "loss_clip"
     best_metric = -float("inf") if monitor_higher_better else float("inf")
     start_epoch = 0
     global_step = 0
@@ -613,6 +739,8 @@ def main() -> None:
 
     try:
         for epoch in range(start_epoch, epochs):
+            if hasattr(train_dataset, "set_epoch"):
+                train_dataset.set_epoch(epoch)
             cur_lambda_clip = compute_lambda_clip(epoch, epochs, lcfg)
             criterion.lambda_clip = cur_lambda_clip
 
@@ -631,6 +759,7 @@ def main() -> None:
                 grad_clip_norm=grad_clip_norm,
                 epoch=epoch,
                 global_step=global_step,
+                total_batches=num_batches_per_epoch,
             )
 
             val_metrics, val_samples = evaluate(
@@ -653,7 +782,8 @@ def main() -> None:
                 f"Val L={val_metrics['loss']:.4f} "
                 f"(CLIP={val_metrics['loss_clip']:.4f}, CTC={val_metrics['loss_ctc']:.4f}) | "
                 f"Acc={val_metrics['word_acc'] * 100:.2f}% "
-                f"(CI={val_metrics['word_acc_ci'] * 100:.2f}%) | "
+                f"(CI={val_metrics['word_acc_ci'] * 100:.2f}%, "
+                f"Alnum36={val_metrics['alnum36_acc'] * 100:.2f}%) | "
                 f"CER={val_metrics['cer'] * 100:.2f}% | "
                 f"scale={train_metrics['logit_scale']:.2f} | "
                 f"lam_clip={cur_lambda_clip:.3f} | "
@@ -678,6 +808,7 @@ def main() -> None:
             writer.add_scalar("val/loss_ctc", val_metrics["loss_ctc"], epoch)
             writer.add_scalar("val/word_acc", val_metrics["word_acc"], epoch)
             writer.add_scalar("val/word_acc_ci", val_metrics["word_acc_ci"], epoch)
+            writer.add_scalar("val/alnum36_acc", val_metrics["alnum36_acc"], epoch)
             writer.add_scalar("val/cer", val_metrics["cer"], epoch)
             writer.flush()
 

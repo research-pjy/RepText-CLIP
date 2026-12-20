@@ -416,6 +416,120 @@ def _fit_font(
     return font, bbox
 
 
+def _make_scene_background(
+    width: int,
+    height: int,
+    rng: random.Random,
+) -> tuple[Image.Image, tuple[int, int, int]]:
+    """Generate a realistic scene-text background (gradient, texture, stripes, or vivid solid)."""
+    mode = rng.random()
+    c1 = np.array([rng.randint(0, 255), rng.randint(0, 255), rng.randint(0, 255)], dtype=np.float32)
+    if mode < 0.35:
+        # Linear or diagonal 2-color gradient.
+        delta = np.array(
+            [rng.randint(-90, 90), rng.randint(-90, 90), rng.randint(-90, 90)],
+            dtype=np.float32,
+        )
+        c2 = np.clip(c1 + delta, 0.0, 255.0)
+        xs = np.linspace(0.0, 1.0, width, dtype=np.float32)[None, :]
+        ys = np.linspace(0.0, 1.0, height, dtype=np.float32)[:, None]
+        angle = rng.uniform(0.0, math.pi)
+        t = np.cos(angle) * xs + np.sin(angle) * ys
+        t = (t - t.min()) / max(1e-5, float(t.max() - t.min()))
+        arr = c1[None, None, :] * (1.0 - t[:, :, None]) + c2[None, None, :] * t[:, :, None]
+        img = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
+        mean_rgb = tuple(int(v) for v in arr.mean(axis=(0, 1)))
+    elif mode < 0.65:
+        # Smooth low-frequency noise texture with subtle color tint.
+        np_rng = np.random.default_rng(rng.randrange(1 << 30))
+        gh, gw = max(2, height // 4), max(4, width // 4)
+        noise = np_rng.normal(0.0, rng.uniform(18.0, 42.0), size=(gh, gw, 3)).astype(np.float32)
+        small = np.clip(c1[None, None, :] + noise, 0.0, 255.0).astype(np.uint8)
+        img = Image.fromarray(small, mode="RGB").resize((width, height), resample=Image.BILINEAR)
+        mean_rgb = tuple(int(v) for v in np.asarray(img, dtype=np.float32).mean(axis=(0, 1)))
+    elif mode < 0.85:
+        # Signage background with horizontal/vertical stripe bands.
+        img = Image.new("RGB", (width, height), color=tuple(int(v) for v in c1))
+        draw = ImageDraw.Draw(img)
+        band_delta = rng.randint(-65, 65)
+        band_color = tuple(int(max(0, min(255, v + band_delta))) for v in c1)
+        if rng.random() < 0.6:
+            bh = rng.randint(2, max(3, height // 3))
+            draw.rectangle([0, 0, width, bh], fill=band_color)
+            if rng.random() < 0.5:
+                draw.rectangle([0, height - bh, width, height], fill=band_color)
+        else:
+            step = rng.randint(6, 18)
+            for sx in range(0, width, step * 2):
+                draw.rectangle([sx, 0, min(width, sx + step), height], fill=band_color)
+        mean_rgb = tuple(int(v) for v in np.asarray(img, dtype=np.float32).mean(axis=(0, 1)))
+    else:
+        # Solid vivid background color.
+        mean_rgb = tuple(int(v) for v in c1)
+        img = Image.new("RGB", (width, height), color=mean_rgb)
+    return img, mean_rgb
+
+
+def _sample_foreground_for_bg(
+    bg_rgb: tuple[int, int, int],
+    rng: random.Random,
+    min_diff: float = 45.0,
+) -> tuple[int, int, int]:
+    bg_lum = _luminance(bg_rgb)
+    prefer_light = bg_lum < 128.0
+    for _ in range(16):
+        if prefer_light:
+            fg = (rng.randint(170, 255), rng.randint(170, 255), rng.randint(170, 255))
+        else:
+            fg = (rng.randint(0, 95), rng.randint(0, 95), rng.randint(0, 95))
+        if abs(_luminance(fg) - bg_lum) >= min_diff:
+            return fg
+    return (245, 245, 245) if prefer_light else (18, 18, 18)
+
+
+def _perspective_coeffs(
+    src_pts: list[tuple[float, float]],
+    dst_pts: list[tuple[float, float]],
+) -> list[float]:
+    """Solve 8-parameter PIL PERSPECTIVE transform coefficients via NumPy."""
+    matrix = []
+    for (dx, dy), (sx, sy) in zip(dst_pts, src_pts):
+        matrix.append([dx, dy, 1.0, 0.0, 0.0, 0.0, -sx * dx, -sx * dy])
+        matrix.append([0.0, 0.0, 0.0, dx, dy, 1.0, -sy * dx, -sy * dy])
+    a = np.asarray(matrix, dtype=np.float64)
+    b = np.asarray([coord for pt in src_pts for coord in pt], dtype=np.float64)
+    coeffs = np.linalg.solve(a, b)
+    return coeffs.tolist()
+
+
+def _apply_perspective_warp(
+    img: Image.Image,
+    rng: random.Random,
+    fill_color: tuple[int, int, int],
+) -> Image.Image:
+    w, h = img.size
+    dx = w * 0.06
+    dy = h * 0.14
+    src = [(0.0, 0.0), (float(w), 0.0), (float(w), float(h)), (0.0, float(h))]
+    dst = [
+        (rng.uniform(0.0, dx), rng.uniform(0.0, dy)),
+        (w - rng.uniform(0.0, dx), rng.uniform(0.0, dy)),
+        (w - rng.uniform(0.0, dx), h - rng.uniform(0.0, dy)),
+        (rng.uniform(0.0, dx), h - rng.uniform(0.0, dy)),
+    ]
+    try:
+        coeffs = _perspective_coeffs(src, dst)
+        return img.transform(
+            (w, h),
+            Image.PERSPECTIVE,
+            coeffs,
+            resample=Image.BILINEAR,
+            fillcolor=fill_color,
+        )
+    except np.linalg.LinAlgError:
+        return img
+
+
 def render_text_crop(
     text: str,
     width: int = 128,
@@ -423,25 +537,91 @@ def render_text_crop(
     fonts: list[str] | None = None,
     rng: random.Random | None = None,
     augment_on_cpu: bool = False,
+    realistic_scene: bool = False,
 ) -> Image.Image:
-    """Render ``text`` onto a ``(width, height)`` RGB PIL image."""
+    """Render ``text`` onto a ``(width, height)`` RGB PIL image.
+
+    When ``realistic_scene=True``, adds textured/gradient backgrounds, signage
+    borders/stripes, outlines or drop shadows, tight bounding-box crops resized
+    to ``(width, height)``, and subtle perspective warps.
+    """
     if rng is None:
         rng = random.Random()
 
-    bg_color, fg_color = _sample_contrast_colors(rng)
-    img = Image.new("RGB", (width, height), color=bg_color)
-    draw = ImageDraw.Draw(img)
-
     font_path = rng.choice(fonts) if fonts else None
-    font, bbox = _fit_font(text, font_path, width, height, rng)
-    tw = bbox[2] - bbox[0]
-    th = bbox[3] - bbox[1]
 
-    slack_x = max(0, width - tw - 4)
-    slack_y = max(0, height - th - 2)
-    x = 2 + (rng.randint(0, slack_x) if slack_x > 0 else 0) - bbox[0]
-    y = 1 + (rng.randint(0, slack_y) if slack_y > 0 else 0) - bbox[1]
-    draw.text((x, y), text, fill=fg_color, font=font)
+    if realistic_scene:
+        tight_crop = rng.random() < 0.55
+        if tight_crop:
+            font_size = rng.randint(18, 30)
+            font = _load_font(font_path, font_size)
+            dummy_draw = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+            bbox = dummy_draw.textbbox((0, 0), text, font=font)
+            tw, th = max(4, bbox[2] - bbox[0]), max(4, bbox[3] - bbox[1])
+            pad_x = rng.randint(2, 6)
+            pad_y = rng.randint(1, 5)
+            cw = max(8, tw + 2 * pad_x)
+            ch = max(8, th + 2 * pad_y)
+            x = pad_x - bbox[0]
+            y = pad_y - bbox[1]
+        else:
+            cw, ch = width, height
+            font, bbox = _fit_font(text, font_path, cw, ch, rng)
+            tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+            slack_x = max(0, cw - tw - 4)
+            slack_y = max(0, ch - th - 2)
+            x = 2 + (rng.randint(0, slack_x) if slack_x > 0 else 0) - bbox[0]
+            y = 1 + (rng.randint(0, slack_y) if slack_y > 0 else 0) - bbox[1]
+
+        img, bg_color = _make_scene_background(cw, ch, rng)
+        fg_color = _sample_foreground_for_bg(bg_color, rng, min_diff=45.0)
+        draw = ImageDraw.Draw(img)
+
+        style_roll = rng.random()
+        if style_roll < 0.30:
+            # Contrasting outline stroke.
+            stroke_w = rng.randint(1, 2)
+            stroke_col = (15, 15, 15) if _luminance(fg_color) > 128 else (240, 240, 240)
+            try:
+                draw.text(
+                    (x, y),
+                    text,
+                    fill=fg_color,
+                    font=font,
+                    stroke_width=stroke_w,
+                    stroke_fill=stroke_col,
+                )
+            except TypeError:
+                draw.text((x, y), text, fill=fg_color, font=font)
+        elif style_roll < 0.55:
+            # Offset drop shadow.
+            dx_s = rng.choice([-1, 1, 2])
+            dy_s = rng.choice([1, 2])
+            shadow_col = tuple(max(0, min(255, int(c * 0.35))) for c in bg_color)
+            draw.text((x + dx_s, y + dy_s), text, fill=shadow_col, font=font)
+            draw.text((x, y), text, fill=fg_color, font=font)
+        else:
+            draw.text((x, y), text, fill=fg_color, font=font)
+
+        if rng.random() < 0.35:
+            img = _apply_perspective_warp(img, rng, fill_color=bg_color)
+
+        if img.size != (width, height):
+            img = img.resize((width, height), resample=Image.BILINEAR)
+    else:
+        bg_color, fg_color = _sample_contrast_colors(rng)
+        img = Image.new("RGB", (width, height), color=bg_color)
+        draw = ImageDraw.Draw(img)
+
+        font, bbox = _fit_font(text, font_path, width, height, rng)
+        tw = bbox[2] - bbox[0]
+        th = bbox[3] - bbox[1]
+
+        slack_x = max(0, width - tw - 4)
+        slack_y = max(0, height - th - 2)
+        x = 2 + (rng.randint(0, slack_x) if slack_x > 0 else 0) - bbox[0]
+        y = 1 + (rng.randint(0, slack_y) if slack_y > 0 else 0) - bbox[1]
+        draw.text((x, y), text, fill=fg_color, font=font)
 
     if augment_on_cpu:
         if rng.random() < 0.65:
@@ -598,6 +778,7 @@ class SyntheticOCRDataset(Dataset):
         font_dirs: list[str] | None = None,
         word_list_path: str | None = None,
         augment_on_cpu: bool = False,
+        realistic_scene: bool = False,
         seed: int | None = None,
     ) -> None:
         super().__init__()
@@ -610,6 +791,7 @@ class SyntheticOCRDataset(Dataset):
         self.max_word_len = int(max_word_len)
         self.num_hard_negatives = int(num_hard_negatives)
         self.augment_on_cpu = bool(augment_on_cpu)
+        self.realistic_scene = bool(realistic_scene)
         self.seed = seed
 
         self.fonts = discover_system_fonts(font_dirs)
@@ -645,6 +827,7 @@ class SyntheticOCRDataset(Dataset):
             fonts=self.fonts,
             rng=rng,
             augment_on_cpu=self.augment_on_cpu,
+            realistic_scene=self.realistic_scene,
         )
 
         # Convert PIL RGB uint8 [H, W, 3] -> float32 tensor [3, H, W] in [0, 1].
