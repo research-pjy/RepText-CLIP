@@ -129,7 +129,17 @@ Streams **MJSynth** (`priyank-m/MJSynth_text_recognition:train`, auto-fallback t
   --save_dir /content/drive/MyDrive/Projects/RepText-CLIP/runs/mjsynth_ctc
 ```
 
-### 7. Monitor with TensorBoard
+### 7. Interactive Gradio Demo (Colab / Local)
+Launch an interactive web UI with upload/clipboard-paste word-crop OCR and a live synthetic stress sandbox (works with both fused `deploy_*_fp16.pt` and training `best.pt`):
+
+```bash
+!pip install -q gradio
+!python app.py \
+  --checkpoint /content/drive/MyDrive/Projects/RepText-CLIP/deploy/deploy_mjsynth_annealed_fp16.pt \
+  --share
+```
+
+### 8. Monitor with TensorBoard
 ```bash
 %load_ext tensorboard
 %tensorboard --logdir /content/drive/MyDrive/Projects/RepText-CLIP/runs
