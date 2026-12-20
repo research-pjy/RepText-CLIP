@@ -1,0 +1,27 @@
+# Model checkpoints & exports
+*.pt
+*.pth
+*.onnx
+*.tmp
+
+# External datasets & caches (keep data/*.py source files tracked!)
+datasets/
+data_cache/
+*.lmdb
+*.tar
+*.zip
+
+# Logs & TensorBoard runs
+runs/
+
+# Python artifacts
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+.pytest_cache/
+
+# Jupyter / Colab
+.ipynb_checkpoints/
+.DS_Store
