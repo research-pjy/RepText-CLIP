@@ -12,8 +12,11 @@ from typing import Any, Iterator
 
 import numpy as np
 import torch
-from PIL import Image
+from PIL import Image, ImageFile
 from torch.utils.data import Dataset, IterableDataset
+
+# MJSynth contains a small number of truncated JPEGs.
+ImageFile.LOAD_TRUNCATED_IMAGES = True
 
 from data.synthetic_ocr import (
     discover_system_fonts,
@@ -395,6 +398,9 @@ class HFStreamingSTRDataset(IterableDataset):
                     self.seed + self.epoch * 1009 + worker_id * 97 + pass_idx * 10007,
                 )
                 continue
+            except Exception:
+                # Skip corrupt/truncated image records without crashing the worker.
+                continue
 
             text = _extract_text(row.get(self._txt_col), self.max_word_len)
             if text is None:
@@ -547,7 +553,10 @@ class HFParquetSTRDataset(Dataset):
 
         for _ in range(10):
             row_idx = rng.randrange(self._num_rows)
-            row = self.arrow_ds[row_idx]
+            try:
+                row = self.arrow_ds[row_idx]
+            except Exception:
+                continue
             text = _extract_text(row.get(self._txt_col), self.max_word_len)
             if text is None:
                 continue
