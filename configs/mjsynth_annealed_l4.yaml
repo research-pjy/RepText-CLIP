@@ -20,7 +20,7 @@ model:
   clip_dropout: 0.1
 
 data:
-  source: hf_stream
+  source: hf_parquet
   train_repos:
     - priyank-m/MJSynth_text_recognition:train
     - redactable-llm/synth-text-recognition:train
@@ -28,7 +28,7 @@ data:
     - MiXaiLL76/IIIT5K_OCR:train
     - Bekhouche/SVT_STR:train
   train_samples_per_epoch: 204800
-  shuffle_buffer: 10000
+  max_shards: 4
   synthetic_mix_ratio: 0.20
   realistic_scene: true
   img_height: 32

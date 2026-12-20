@@ -1,6 +1,6 @@
 """Data loading and synthetic/real scene-text OCR dataset utilities."""
 
-from data.scene_text import HFSTRDataset, HFStreamingSTRDataset
+from data.scene_text import HFParquetSTRDataset, HFSTRDataset, HFStreamingSTRDataset
 from data.synthetic_ocr import (
     GPUAugmentor,
     SyntheticOCRDataset,
@@ -13,6 +13,7 @@ from data.synthetic_ocr import (
 
 __all__ = [
     "GPUAugmentor",
+    "HFParquetSTRDataset",
     "HFSTRDataset",
     "HFStreamingSTRDataset",
     "SyntheticOCRDataset",

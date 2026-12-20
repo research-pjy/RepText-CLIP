@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import itertools
 import random
+from pathlib import Path
 from typing import Any, Iterator
 
 import numpy as np
@@ -318,14 +319,15 @@ class HFStreamingSTRDataset(IterableDataset):
     def _open_worker_stream(self, worker_id: int, num_workers: int, stream_seed: int):
         load_dataset = _require_datasets()
         ds = load_dataset(self._repo_id, split=self._split_name, streaming=True)
-        if num_workers > 1:
+        n_shards = int(getattr(ds, "n_shards", 1) or 1)
+        if num_workers > 1 and n_shards >= num_workers:
             try:
                 ds = ds.shard(num_shards=num_workers, index=worker_id)
                 sharded_via_hf = True
             except Exception:
                 sharded_via_hf = False
         else:
-            sharded_via_hf = True
+            sharded_via_hf = False
 
         if self.shuffle_buffer > 0:
             ds = ds.shuffle(seed=stream_seed, buffer_size=self.shuffle_buffer)
@@ -353,6 +355,7 @@ class HFStreamingSTRDataset(IterableDataset):
         )
 
         yielded = 0
+        yielded_this_pass = 0
         while yielded < target_count:
             if self.synthetic_mix_ratio > 0.0 and rng.random() < self.synthetic_mix_ratio:
                 text = sample_random_text(rng=rng, min_len=2, max_len=min(18, self.max_word_len))
@@ -381,7 +384,11 @@ class HFStreamingSTRDataset(IterableDataset):
             try:
                 row = next(stream_iter)
             except StopIteration:
+                if yielded_this_pass == 0:
+                    # Guard against infinite reopen loop on empty/under-sharded streams.
+                    break
                 pass_idx += 1
+                yielded_this_pass = 0
                 stream_iter = self._open_worker_stream(
                     worker_id,
                     num_workers,
@@ -405,3 +412,155 @@ class HFStreamingSTRDataset(IterableDataset):
                 rng=rng,
             )
             yielded += 1
+            yielded_this_pass += 1
+
+
+class HFParquetSTRDataset(Dataset):
+    """Map-style memory-mapped Parquet STR dataset cached on local SSD.
+
+    Downloads only ``max_shards`` Parquet files once via ``hf_hub_download``
+    (e.g. 4 shards ≈ 2 GB ≈ 1.44M MJSynth images), loads them with Arrow
+    memory-mapping (minimal RAM), and supports full multi-worker PyTorch loading.
+    """
+
+    def __init__(
+        self,
+        repo_candidates: list[str],
+        tokenizer: CharTokenizer,
+        samples_per_epoch: int,
+        max_shards: int = 4,
+        img_height: int = 32,
+        img_width: int = 128,
+        max_text_len: int = 32,
+        max_word_len: int = 24,
+        num_hard_negatives: int = 2,
+        synthetic_mix_ratio: float = 0.20,
+        realistic_scene_synth: bool = True,
+        seed: int = 42,
+    ) -> None:
+        super().__init__()
+        load_dataset = _require_datasets()
+        try:
+            from huggingface_hub import HfApi, hf_hub_download
+        except ImportError as exc:
+            raise ImportError(
+                "huggingface_hub is required for hf_parquet training. "
+                "Install it with: pip install -q datasets huggingface_hub"
+            ) from exc
+
+        self.tokenizer = tokenizer
+        self.samples_per_epoch = int(samples_per_epoch)
+        self.max_shards = max(1, int(max_shards))
+        self.img_height = int(img_height)
+        self.img_width = int(img_width)
+        self.max_text_len = int(max_text_len)
+        self.max_word_len = int(max_word_len)
+        self.num_hard_negatives = int(num_hard_negatives)
+        self.synthetic_mix_ratio = float(synthetic_mix_ratio)
+        self.realistic_scene_synth = bool(realistic_scene_synth)
+        self.seed = int(seed)
+        self.fonts = discover_system_fonts()
+
+        api = HfApi()
+        arrow_ds = None
+        selected_desc = ""
+        last_err: Exception | None = None
+
+        for spec in repo_candidates:
+            repo_id, explicit_split = _parse_repo_spec(spec)
+            split_name = (explicit_split or "train").lower()
+            try:
+                all_files = api.list_repo_files(repo_id=repo_id, repo_type="dataset")
+                parquet_files = sorted(f for f in all_files if f.lower().endswith(".parquet"))
+                if not parquet_files:
+                    raise ValueError(f"No .parquet files found in {repo_id}")
+
+                split_files = [f for f in parquet_files if split_name in Path(f).name.lower()]
+                candidates = split_files if split_files else parquet_files
+                chosen = candidates[: self.max_shards]
+
+                print(
+                    f"[HFParquetSTRDataset] Downloading/caching {len(chosen)}/{len(candidates)} "
+                    f"shard(s) from {repo_id} ({split_name}) ..."
+                )
+                local_files = [
+                    hf_hub_download(repo_id=repo_id, filename=fn, repo_type="dataset")
+                    for fn in chosen
+                ]
+                arrow_ds = load_dataset("parquet", data_files=local_files, split="train")
+                selected_desc = f"{repo_id}:{split_name} ({len(local_files)} shards)"
+                break
+            except Exception as exc:
+                print(f"[HFParquetSTRDataset] Candidate {spec} unavailable: {exc}")
+                last_err = exc
+
+        if arrow_ds is None:
+            raise RuntimeError(
+                f"Failed to load any Parquet STR dataset from {repo_candidates} ({last_err})"
+            )
+
+        img_col, txt_col = _detect_columns(list(arrow_ds.column_names))
+        if img_col is None or txt_col is None:
+            raise ValueError(
+                f"[HFParquetSTRDataset] Could not detect image/text columns from {arrow_ds.column_names}"
+            )
+
+        self.arrow_ds = arrow_ds
+        self._img_col = img_col
+        self._txt_col = txt_col
+        self._num_rows = len(arrow_ds)
+        print(
+            f"[HFParquetSTRDataset] Ready: {selected_desc} | total_rows={self._num_rows:,} "
+            f"| samples_per_epoch={self.samples_per_epoch:,} | img_col={img_col!r} "
+            f"| txt_col={txt_col!r} | mix_synth={self.synthetic_mix_ratio:.2f}"
+        )
+
+    def __len__(self) -> int:
+        return self.samples_per_epoch
+
+    def _make_synth_sample(self, rng: random.Random) -> dict[str, Any]:
+        text = sample_random_text(rng=rng, min_len=2, max_len=min(18, self.max_word_len))
+        pil_img = render_text_crop(
+            text=text,
+            width=self.img_width,
+            height=self.img_height,
+            fonts=self.fonts,
+            rng=rng,
+            augment_on_cpu=False,
+            realistic_scene=self.realistic_scene_synth,
+        )
+        arr = np.asarray(pil_img, dtype=np.float32) * (1.0 / 255.0)
+        image_tensor = torch.from_numpy(arr).permute(2, 0, 1).contiguous()
+        return _build_sample(
+            image_tensor=image_tensor,
+            text=text,
+            tokenizer=self.tokenizer,
+            max_text_len=self.max_text_len,
+            num_hard_negatives=self.num_hard_negatives,
+            rng=rng,
+        )
+
+    def __getitem__(self, idx: int) -> dict[str, Any]:
+        rng = random.Random()
+        if self.synthetic_mix_ratio > 0.0 and rng.random() < self.synthetic_mix_ratio:
+            return self._make_synth_sample(rng)
+
+        for _ in range(10):
+            row_idx = rng.randrange(self._num_rows)
+            row = self.arrow_ds[row_idx]
+            text = _extract_text(row.get(self._txt_col), self.max_word_len)
+            if text is None:
+                continue
+            image_tensor = _pil_to_tensor(row.get(self._img_col), self.img_width, self.img_height)
+            if image_tensor is None:
+                continue
+            return _build_sample(
+                image_tensor=image_tensor,
+                text=text,
+                tokenizer=self.tokenizer,
+                max_text_len=self.max_text_len,
+                num_hard_negatives=self.num_hard_negatives,
+                rng=rng,
+            )
+
+        return self._make_synth_sample(rng)

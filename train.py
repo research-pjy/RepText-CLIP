@@ -20,7 +20,7 @@ from torch.utils.data import DataLoader, IterableDataset
 from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 
-from data.scene_text import HFSTRDataset, HFStreamingSTRDataset
+from data.scene_text import HFParquetSTRDataset, HFSTRDataset, HFStreamingSTRDataset
 from data.synthetic_ocr import GPUAugmentor, SyntheticOCRDataset, ocr_collate_fn
 from losses.text_clip_loss import TextCLIPCTCLoss
 from models.text_clip import CharTokenizer, TextCLIPModel
@@ -308,6 +308,30 @@ def build_datasets(
             )
         return train_ds, val_ds, source
 
+    if source == "hf_parquet":
+        train_ds = HFParquetSTRDataset(
+            repo_candidates=list(dcfg["train_repos"]),
+            samples_per_epoch=int(dcfg.get("train_samples_per_epoch", 204800)),
+            max_shards=int(dcfg.get("max_shards", 4)),
+            max_word_len=max_word_len,
+            num_hard_negatives=num_hard_negatives,
+            synthetic_mix_ratio=float(dcfg.get("synthetic_mix_ratio", 0.20)),
+            realistic_scene_synth=bool(dcfg.get("realistic_scene", True)),
+            seed=int(cfg["training"].get("seed", 42)),
+            **common,
+        )
+        val_ds = HFSTRDataset(
+            repo_specs=list(dcfg["val_repos"]),
+            max_word_len=max_word_len,
+            num_hard_negatives=num_hard_negatives,
+            val_holdout_fraction=0.0,
+            split_mode="all",
+            repeat_factor=1,
+            seed=int(dcfg.get("val_seed", 1337)),
+            **common,
+        )
+        return train_ds, val_ds, source
+
     if source == "hf_stream":
         train_ds = HFStreamingSTRDataset(
             repo_candidates=list(dcfg["train_repos"]),
@@ -333,7 +357,7 @@ def build_datasets(
         return train_ds, val_ds, source
 
     raise ValueError(
-        f"Unsupported data.source={source!r}. Choose from 'synthetic', 'hf_real', 'hf_stream'."
+        f"Unsupported data.source={source!r}. Choose from 'synthetic', 'hf_real', 'hf_parquet', 'hf_stream'."
     )
 
 
