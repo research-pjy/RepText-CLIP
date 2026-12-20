@@ -39,49 +39,64 @@ This checks tensor shapes, backward gradients on every trainable parameter, exac
 ```bash
 !python train.py \
   --config configs/a100.yaml \
-  --save_dir /content/drive/MyDrive/RepText-CLIP/runs/joint_exp1
+  --save_dir /content/drive/MyDrive/Projects/RepText-CLIP/runs/joint_exp1
 ```
 
 **On L4 (24 GB, matched effective batch size 1024 via `grad_accum_steps=4`):**
 ```bash
 !python train.py \
   --config configs/l4.yaml \
-  --save_dir /content/drive/MyDrive/RepText-CLIP/runs/joint_exp1
+  --save_dir /content/drive/MyDrive/Projects/RepText-CLIP/runs/joint_exp1
 ```
 
 **Resume after disconnect (even when switching A100 ↔ L4):**
 ```bash
 !python train.py \
   --config configs/l4.yaml \
-  --save_dir /content/drive/MyDrive/RepText-CLIP/runs/joint_exp1 \
-  --resume /content/drive/MyDrive/RepText-CLIP/runs/joint_exp1/last.pt
+  --save_dir /content/drive/MyDrive/Projects/RepText-CLIP/runs/joint_exp1 \
+  --resume /content/drive/MyDrive/Projects/RepText-CLIP/runs/joint_exp1/last.pt
 ```
 
 ### 4. Ablations & Two-Stage Training
 
 **Pure-CTC Baseline Ablation (`lambda_clip = 0.0`):**
 ```bash
-!python train.py --config configs/baseline_ctc_a100.yaml --save_dir /content/drive/MyDrive/RepText-CLIP/runs/ctc_baseline
+!python train.py --config configs/baseline_ctc_a100.yaml --save_dir /content/drive/MyDrive/Projects/RepText-CLIP/runs/ctc_baseline
 ```
 
 **Two-Stage Training (Stage 1 CLIP → Stage 2 CTC):**
 ```bash
 # Stage 1: Text-CLIP pre-training only
-!python train.py --config configs/stage1_clip_a100.yaml --save_dir /content/drive/MyDrive/RepText-CLIP/runs/stage1_clip
+!python train.py --config configs/stage1_clip_a100.yaml --save_dir /content/drive/MyDrive/Projects/RepText-CLIP/runs/stage1_clip
 
 # Stage 2: CTC fine-tuning initialized from Stage 1 weights
 !python train.py \
   --config configs/a100.yaml \
   --lambda_clip 0.0 \
   --lambda_ctc 1.0 \
-  --init_from /content/drive/MyDrive/RepText-CLIP/runs/stage1_clip/best.pt \
-  --save_dir /content/drive/MyDrive/RepText-CLIP/runs/stage2_ctc
+  --init_from /content/drive/MyDrive/Projects/RepText-CLIP/runs/stage1_clip/best.pt \
+  --save_dir /content/drive/MyDrive/Projects/RepText-CLIP/runs/stage2_ctc
 ```
 
-### 5. Monitor with TensorBoard
+### 5. Head-to-Head Evaluation, Stress Tests & Deploy Export
+
+```bash
+!pip install -q datasets
+!python scripts/eval_and_export.py \
+  --checkpoints \
+    joint=/content/drive/MyDrive/Projects/RepText-CLIP/runs/joint_exp1/best.pt \
+    ctc_baseline=/content/drive/MyDrive/Projects/RepText-CLIP/runs/ctc_baseline/best.pt \
+  --real_benchmarks \
+  --export_dir /content/drive/MyDrive/Projects/RepText-CLIP/deploy \
+  --save_json /content/drive/MyDrive/Projects/RepText-CLIP/eval_results.json
+```
+
+This verifies strict IEEE `float32` re-parameterization parity (`max_diff < 1e-4`), exports fused `deploy_<name>_fp16.pt` (~10.4 MB), evaluates every checkpoint on identical degradation and confusable-spelling stress suites, optionally runs zero-shot real STR benchmarks (**IIIT5K, SVT, IC13, IC15**), and prints disagreement examples + JSON output.
+
+### 6. Monitor with TensorBoard
 ```bash
 %load_ext tensorboard
-%tensorboard --logdir /content/drive/MyDrive/RepText-CLIP/runs
+%tensorboard --logdir /content/drive/MyDrive/Projects/RepText-CLIP/runs
 ```
 
 Or open [`notebooks/colab_train.ipynb`](notebooks/colab_train.ipynb) directly in Google Colab.
