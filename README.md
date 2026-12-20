@@ -91,7 +91,7 @@ This checks tensor shapes, backward gradients on every trainable parameter, exac
   --save_json /content/drive/MyDrive/Projects/RepText-CLIP/eval_results.json
 ```
 
-This verifies strict IEEE `float32` re-parameterization parity (`max_diff < 1e-4`), exports fused `deploy_<name>_fp16.pt` (~10.4 MB), evaluates every checkpoint on identical degradation and confusable-spelling stress suites, optionally runs zero-shot real STR benchmarks (**IIIT5K, SVT, IC13, IC15**), and prints disagreement examples + JSON output.
+This verifies strict IEEE `float32` re-parameterization parity (`max_diff < 1e-4`), exports fused `deploy_<name>_fp16.pt` (~10.4 MB), evaluates every checkpoint on identical degradation and confusable-spelling stress suites, optionally runs zero-shot real STR benchmarks (**IIIT5K, SVT, IC13, IC15, CUTE80**), and prints disagreement examples + JSON output.
 
 ### 6. Monitor with TensorBoard
 ```bash
@@ -102,9 +102,11 @@ This verifies strict IEEE `float32` re-parameterization parity (`max_diff < 1e-4
 Or open [`notebooks/colab_train.ipynb`](notebooks/colab_train.ipynb) directly in Google Colab.
 
 ## Configs Included
-- `configs/a100.yaml` — Joint CLIP+CTC (`bf16`, `batch_size=1024`, `grad_accum=1`)
-- `configs/l4.yaml` — Joint CLIP+CTC (`bf16`, `batch_size=256`, `grad_accum=4`)
-- `configs/l40s.yaml` — Joint CLIP+CTC (`bf16`, `batch_size=1024`, `grad_accum=1`)
+- `configs/annealed_a100.yaml` — **Recommended:** equal-budget 50-epoch cosine-annealed CLIP → CTC (`lambda_clip: 0.25 → 0.0` over first 80% of epochs, A100)
+- `configs/annealed_l4.yaml` — **Recommended:** same annealed recipe for L4 24 GB (`batch_size=256`, `grad_accum=4`)
+- `configs/a100.yaml` — Constant joint CLIP+CTC (`bf16`, `batch_size=1024`, `grad_accum=1`)
+- `configs/l4.yaml` — Constant joint CLIP+CTC (`bf16`, `batch_size=256`, `grad_accum=4`)
+- `configs/l40s.yaml` — Constant joint CLIP+CTC (`bf16`, `batch_size=1024`, `grad_accum=1`)
 - `configs/baseline_ctc_a100.yaml` — Pure-CTC ablation (A100)
 - `configs/baseline_ctc_l4.yaml` — Pure-CTC ablation (L4)
 - `configs/stage1_clip_a100.yaml` — Stage-1 CLIP-only pre-training (A100)

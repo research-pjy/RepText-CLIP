@@ -125,6 +125,35 @@ def build_scheduler(
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
 
+def compute_lambda_clip(epoch: int, total_epochs: int, lcfg: dict[str, Any]) -> float:
+    """Compute scheduled ``lambda_clip`` weight for the given epoch."""
+    start = float(lcfg.get("lambda_clip", 1.0))
+    end = float(lcfg.get("lambda_clip_end", 0.0))
+    schedule = str(lcfg.get("clip_schedule", "constant")).lower().strip()
+    hold_epochs = int(lcfg.get("clip_hold_epochs", 0))
+    decay_end_fraction = float(lcfg.get("clip_decay_end_fraction", 1.0))
+
+    if schedule == "constant" or start == 0.0:
+        return start
+
+    decay_end_epoch = max(hold_epochs + 1, int(round(total_epochs * decay_end_fraction)))
+    if epoch < hold_epochs:
+        return start
+    if epoch >= decay_end_epoch:
+        return end
+
+    progress = float(epoch - hold_epochs) / float(max(1, decay_end_epoch - hold_epochs))
+    progress = min(max(progress, 0.0), 1.0)
+    if schedule == "cosine":
+        return end + 0.5 * (start - end) * (1.0 + math.cos(math.pi * progress))
+    if schedule == "linear":
+        return start + (end - start) * progress
+
+    raise ValueError(
+        f"Unsupported clip_schedule {schedule!r}. Choose from 'constant', 'cosine', 'linear'."
+    )
+
+
 def load_config(config_path: str) -> dict[str, Any]:
     with open(config_path, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
@@ -147,6 +176,12 @@ def apply_cli_overrides(cfg: dict[str, Any], args: argparse.Namespace) -> dict[s
         cfg["training"]["lr"] = args.lr
     if args.lambda_clip is not None:
         cfg["loss"]["lambda_clip"] = args.lambda_clip
+    if args.lambda_clip_end is not None:
+        cfg["loss"]["lambda_clip_end"] = args.lambda_clip_end
+    if args.clip_schedule is not None:
+        cfg["loss"]["clip_schedule"] = args.clip_schedule
+    if args.clip_decay_end_fraction is not None:
+        cfg["loss"]["clip_decay_end_fraction"] = args.clip_decay_end_fraction
     if args.lambda_ctc is not None:
         cfg["loss"]["lambda_ctc"] = args.lambda_ctc
     if args.precision is not None:
@@ -391,6 +426,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--epochs", type=int, default=None)
     parser.add_argument("--lr", type=float, default=None)
     parser.add_argument("--lambda_clip", type=float, default=None)
+    parser.add_argument("--lambda_clip_end", type=float, default=None)
+    parser.add_argument(
+        "--clip_schedule",
+        type=str,
+        default=None,
+        choices=["constant", "cosine", "linear"],
+    )
+    parser.add_argument("--clip_decay_end_fraction", type=float, default=None)
     parser.add_argument("--lambda_ctc", type=float, default=None)
     parser.add_argument("--precision", type=str, default=None, choices=["bf16", "fp16", "fp32"])
     return parser.parse_args()
@@ -429,7 +472,15 @@ def main() -> None:
         f"Batch: {tcfg['batch_size']} x grad_accum={tcfg.get('grad_accum_steps', 1)} "
         f"(effective {tcfg['batch_size'] * tcfg.get('grad_accum_steps', 1)})"
     )
-    print(f"Loss weights: lambda_clip={lcfg['lambda_clip']}, lambda_ctc={lcfg['lambda_ctc']}")
+    clip_schedule = str(lcfg.get("clip_schedule", "constant")).lower().strip()
+    if clip_schedule != "constant":
+        print(
+            f"Loss weights: lambda_clip={lcfg['lambda_clip']} -> {lcfg.get('lambda_clip_end', 0.0)} "
+            f"({clip_schedule}, end_frac={lcfg.get('clip_decay_end_fraction', 1.0)}, "
+            f"hold={lcfg.get('clip_hold_epochs', 0)}), lambda_ctc={lcfg['lambda_ctc']}"
+        )
+    else:
+        print(f"Loss weights: lambda_clip={lcfg['lambda_clip']}, lambda_ctc={lcfg['lambda_ctc']}")
     print("=" * 72)
 
     tokenizer = CharTokenizer()
@@ -562,6 +613,9 @@ def main() -> None:
 
     try:
         for epoch in range(start_epoch, epochs):
+            cur_lambda_clip = compute_lambda_clip(epoch, epochs, lcfg)
+            criterion.lambda_clip = cur_lambda_clip
+
             train_metrics, global_step = train_one_epoch(
                 model=model,
                 criterion=criterion,
@@ -602,6 +656,7 @@ def main() -> None:
                 f"(CI={val_metrics['word_acc_ci'] * 100:.2f}%) | "
                 f"CER={val_metrics['cer'] * 100:.2f}% | "
                 f"scale={train_metrics['logit_scale']:.2f} | "
+                f"lam_clip={cur_lambda_clip:.3f} | "
                 f"lr={train_metrics['lr']:.2e} | "
                 f"{train_metrics['samples_per_sec']:.0f} img/s"
             )
@@ -614,6 +669,7 @@ def main() -> None:
             writer.add_scalar("train/loss_clip", train_metrics["loss_clip"], epoch)
             writer.add_scalar("train/loss_ctc", train_metrics["loss_ctc"], epoch)
             writer.add_scalar("train/logit_scale", train_metrics["logit_scale"], epoch)
+            writer.add_scalar("train/lambda_clip", cur_lambda_clip, epoch)
             writer.add_scalar("train/lr", train_metrics["lr"], epoch)
             writer.add_scalar("train/samples_per_sec", train_metrics["samples_per_sec"], epoch)
 

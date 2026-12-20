@@ -1,0 +1,61 @@
+# RepText-CLIP — Equal-Budget 50-Epoch Annealed CLIP -> CTC (L4 24 GB)
+# Uses grad_accum_steps=4 to match A100 effective batch size of 1024.
+# Cosine-decays lambda_clip 0.25 -> 0.0 over epochs 0..39, then polishes CTC at 0.0 for epochs 40..49.
+model:
+  embed_dim: 256
+  backbone_channels: [64, 128, 256, 384, 384]
+  backbone_blocks: [2, 3, 3, 2, 1]
+  backbone_strides:
+    - [2, 2]
+    - [2, 2]
+    - [2, 1]
+    - [2, 1]
+    - [2, 1]
+  text_d_model: 256
+  text_nhead: 4
+  text_num_layers: 3
+  text_ffn_dim: 512
+  text_max_len: 36
+  text_dropout: 0.1
+  clip_num_heads: 4
+  clip_max_seq_len: 64
+  clip_dropout: 0.1
+
+data:
+  img_height: 32
+  img_width: 128
+  max_text_len: 32
+  min_word_len: 2
+  max_word_len: 18
+  num_hard_negatives: 2
+  train_samples_per_epoch: 102400
+  val_samples: 4096
+  val_seed: 1337
+  num_workers: 2
+  augment_on_gpu: true
+  font_dirs: null
+  word_list_path: null
+
+loss:
+  lambda_clip: 0.25
+  lambda_clip_end: 0.0
+  clip_schedule: cosine
+  clip_hold_epochs: 0
+  clip_decay_end_fraction: 0.80
+  lambda_ctc: 1.0
+  init_temperature: 0.07
+  max_logit_scale: 100.0
+  label_smoothing: 0.0
+
+training:
+  seed: 42
+  precision: bf16
+  epochs: 50
+  batch_size: 256
+  grad_accum_steps: 4
+  lr: 1.0e-3
+  weight_decay: 0.01
+  betas: [0.9, 0.98]
+  warmup_epochs: 2.0
+  min_lr_ratio: 0.05
+  grad_clip_norm: 1.0

@@ -49,10 +49,11 @@ from models.text_clip import CharTokenizer, TextCLIPModel
 from utils.metrics import compute_ocr_metrics
 
 DEFAULT_REAL_BENCHMARKS: list[tuple[str, list[str]]] = [
-    ("IIIT5K", ["MiXaiLL76/IIIT5K_OCR", "tysirai/IIIT5K-STR"]),
-    ("SVT", ["tysirai/SVT-STR"]),
-    ("IC13", ["tysirai/IC13-STR"]),
+    ("IIIT5K", ["MiXaiLL76/IIIT5K_OCR", "Bekhouche/IIIT5K_STR", "tysirai/IIIT5K-STR"]),
+    ("SVT", ["Bekhouche/SVT_STR", "tysirai/SVT-STR"]),
+    ("IC13", ["Bekhouche/IC13_STR", "tysirai/IC13-STR"]),
     ("IC15", ["Bekhouche/IC15_STR", "tysirai/IC15-STR"]),
+    ("CUTE80", ["Bekhouche/CUTE_STR", "tysirai/CUTE80-STR"]),
 ]
 
 REPEAT_SEED_WORDS: list[str] = [
